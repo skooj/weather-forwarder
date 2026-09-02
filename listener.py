@@ -683,8 +683,9 @@ def render_status_page() -> str:
         ("Direction", f'{conditions.get("winddir", "?")}°'),
         ("Humidity", f'{conditions.get("humidity", "?")}%'),
         ("Pressure", f'{conditions.get("pressure_inhg", "?")} inHg'),
-        ("Rain", f'{conditions.get("rainin", "?")} in'),
-        ("Daily Rain", f'{conditions.get("dailyrainin", "?")} in'),
+        ("Rain Rate", f'{conditions.get("precip_rate_in", "0")} in/hr'),
+        ("Rain (1h)", f'{conditions.get("precip_last_hour_in", "0")} in'),
+        ("Daily Rain", f'{conditions.get("precip_since_midnight_in", "0")} in'),
     ]
     conditions_rows = "\n".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in cond_pairs)
 
