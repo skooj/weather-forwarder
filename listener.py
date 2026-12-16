@@ -3,14 +3,22 @@
 Weather Station Forwarder — Local Push Listener
 
 Receives Wunderground-protocol pushes from an Ambient Weather console's
-"Customized" server slot (local network, no cloud round-trip) and forwards
-to Wunderground, CWOP, PWSWeather, OpenWeatherMap, Windy, and WeatherCloud.
+"Customized" server slot (local network, no cloud round-trip) and
+optionally forwards to Wunderground, CWOP, PWSWeather, OpenWeatherMap,
+Windy, and WeatherCloud.
+
+Every forwarding service is optional. A service with no credentials set is
+disabled and skipped. With none configured, this is a pure local receiver
+that serves the status page and JSON API:
+
+  /             status page (auto-refreshing)
+  /api/status   JSON: last push, last conditions, per-service status
 
 Every sender runs on its own thread, fully decoupled from the console's
 push cadence -- a slow or hung service can never block another, and can
-never delay the next console push from being accepted. Per-service status
-(last attempt, last success, last message) is tracked and exposed via a
-small built-in web UI at http://<host>:<port>/.
+never delay the next console push from being accepted.
+																	   
+											   
 
 healthchecks.io (or self-hosted) is pinged on every console push,
 unconditionally -- it answers "is the console reaching the listener at
@@ -21,6 +29,7 @@ a web UI concern, not a paging concern.
 import json
 import logging
 import os
+import re
 import sys
 import time
 import threading
@@ -50,15 +59,15 @@ logging.basicConfig(
 log = logging.getLogger("listener")
 
 # ---------------------------------------------------------------------------
-# Config -- from environment variables
+# Config -- from environment variables. Everything is optional.
 # ---------------------------------------------------------------------------
 
-def require_env(name: str) -> str:
-    val = os.environ.get(name, "").strip()
-    if not val:
-        log.error("Required environment variable %s is not set", name)
-        sys.exit(1)
-    return val
+								  
+										  
+			   
+																	  
+				   
+			  
 
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
@@ -67,17 +76,17 @@ LISTEN_PORT = int(env("LISTEN_PORT", "8090"))
 LAT = env("STATION_LATITUDE")
 LON = env("STATION_LONGITUDE")
 
-CWOP_STATION_ID = require_env("CWOP_STATION_ID")
+CWOP_STATION_ID = env("CWOP_STATION_ID")
 CWOP_VALIDATION_CODE = env("CWOP_VALIDATION_CODE")
 
-WU_STATION_ID = require_env("WUNDERGROUND_STATION_ID")
-WU_STATION_KEY = require_env("WUNDERGROUND_STATION_KEY")
+WU_STATION_ID = env("WUNDERGROUND_STATION_ID")
+WU_STATION_KEY = env("WUNDERGROUND_STATION_KEY")
 
-PWS_STATION_ID = require_env("PWSWEATHER_STATION_ID")
-PWS_API_KEY = require_env("PWSWEATHER_API_KEY")
+PWS_STATION_ID = env("PWSWEATHER_STATION_ID")
+PWS_API_KEY = env("PWSWEATHER_API_KEY")
 
-OWM_API_KEY = require_env("OPENWEATHERMAP_API_KEY")
-OWM_STATION_ID = require_env("OPENWEATHERMAP_STATION_ID")
+OWM_API_KEY = env("OPENWEATHERMAP_API_KEY")
+OWM_STATION_ID = env("OPENWEATHERMAP_STATION_ID")
 
 WINDY_STATION_ID = env("WINDY_STATION_ID")
 WINDY_STATION_PASSWORD = env("WINDY_STATION_PASSWORD")
@@ -87,14 +96,24 @@ WEATHERCLOUD_KEY = env("WEATHERCLOUD_KEY")
 
 HEALTHCHECKS_URL = env("HEALTHCHECKS_URL")
 
+# A service is enabled only if all of its credentials are present.
+ENABLED = {
+    "wunderground": bool(WU_STATION_ID and WU_STATION_KEY),
+    "cwop": bool(CWOP_STATION_ID),
+    "pwsweather": bool(PWS_STATION_ID and PWS_API_KEY),
+    "openweathermap": bool(OWM_API_KEY and OWM_STATION_ID),
+    "windy": bool(WINDY_STATION_ID and WINDY_STATION_PASSWORD),
+    "weathercloud": bool(WEATHERCLOUD_ID and WEATHERCLOUD_KEY),
+}
+
 # ---------------------------------------------------------------------------
 # State (persistent JSON) -- protected by STATE_LOCK
 # ---------------------------------------------------------------------------
 
 STATE_LOCK = threading.Lock()
 
-# Services registered for status tracking / the web UI. Order here is the
-# display order on the status page.
+																		 
+# Display order on the status page.
 SERVICE_NAMES = ["wunderground", "cwop", "pwsweather", "openweathermap", "windy", "weathercloud"]
 
 def default_service_status() -> dict:
@@ -102,7 +121,7 @@ def default_service_status() -> dict:
         "enabled": True,
         "last_attempt_ts": 0,
         "last_success_ts": 0,
-        "last_status": "never run",   # "ok" | "error" | "skipped" | "never run"
+        "last_status": "never run",   # "ok" | "error" | "never run" (| "disabled", computed at render)
         "last_message": "",
     }
 
@@ -166,6 +185,19 @@ def record_service_result(service: str, status: str, message: str = "") -> None:
             elif service == "weathercloud":
                 state["last_weathercloud_ts"] = now
         save_state(state)
+
+def service_view(state: dict) -> dict:
+    """Per-service status as shown to the UI/API, with the enabled flag
+    and a computed 'disabled' status for services without credentials."""
+    out = {}
+    for name in SERVICE_NAMES:
+        svc = dict(state["services"].get(name, default_service_status()))
+        svc["enabled"] = ENABLED[name]
+        if not ENABLED[name]:
+            svc["last_status"] = "disabled"
+            svc["last_message"] = "no credentials configured"
+        out[name] = svc
+    return out
 
 # ---------------------------------------------------------------------------
 # Unit conversions
@@ -321,10 +353,10 @@ def parse_console_push(query: dict) -> dict:
     return c
 
 # ---------------------------------------------------------------------------
-# Senders -- each is self-contained: reads what it needs from `c`, does its
-# own OWM-internal-id-style bootstrap if needed, and returns nothing. All
-# status/timestamp bookkeeping happens via record_service_result(), called
-# by the thread wrapper, not by the sender itself.
+# Senders -- each is self-contained: reads what it needs from `c` and
+# returns a short result string, or raises on failure. All status and
+# timestamp bookkeeping happens in dispatch_sender().
+												  
 # ---------------------------------------------------------------------------
 
 def send_wunderground(c: dict) -> str:
@@ -339,7 +371,7 @@ def send_wunderground(c: dict) -> str:
     if "winddir" in c: optional["winddir"] = c["winddir"]
     if "pressure_inhg" in c: optional["baromin"] = c["pressure_inhg"]
     if "humidity" in c: optional["humidity"] = c["humidity"]
-    if "uv" in c: optional["uv"] = c["uv"]
+    if "uv" in c: optional["UV"] = c["uv"]  # Wunderground's spec uses uppercase UV
     if "solar_radiation" in c: optional["solarradiation"] = c["solar_radiation"]
     if "precip_last_hour_in" in c: optional["rainin"] = c["precip_last_hour_in"]
     if "precip_since_midnight_in" in c: optional["dailyrainin"] = c["precip_since_midnight_in"]
@@ -360,6 +392,8 @@ def send_wunderground(c: dict) -> str:
     return response
 
 def send_cwop(c: dict) -> str:
+    if not (c.get("lat") and c.get("lon")):
+        raise RuntimeError("STATION_LATITUDE / STATION_LONGITUDE must be set for CWOP")
     for field in ("temp_f", "wind_mph", "gust_mph", "winddir"):
         if field not in c:
             raise RuntimeError(f"missing required field {field}, skipped")
@@ -499,6 +533,7 @@ def send_weathercloud(c: dict) -> str:
         raise RuntimeError(f"rejected: {result}")
     return result
 
+# name -> (sender, minimum interval in ms, or None to send on every push)
 SENDERS = {
     "wunderground": (send_wunderground, None),
     "cwop": (send_cwop, 5 * 60 * 1000),
@@ -581,6 +616,8 @@ def handle_push(query: dict) -> None:
 
         due = []
         for name, (_, interval_ms) in SENDERS.items():
+            if not ENABLED[name]:
+                continue
             if interval_ms is None:
                 due.append(name)  # e.g. wunderground -- sends every push
                 continue
@@ -601,10 +638,10 @@ def handle_push(query: dict) -> None:
     # Dispatch every due sender on its own thread -- fully decoupled from
     # this handler and from each other.
     for name in due:
-        if name in ("windy",) and not (WINDY_STATION_ID and WINDY_STATION_PASSWORD):
-            continue
-        if name in ("weathercloud",) and not (WEATHERCLOUD_ID and WEATHERCLOUD_KEY):
-            continue
+																					
+					
+																					
+					
         threading.Thread(target=dispatch_sender, args=(name, conditions), daemon=True).start()
 
     # healthchecks is a pure dead-man's-switch: "is the console reaching
@@ -690,14 +727,15 @@ def render_status_page() -> str:
     conditions_rows = "\n".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in cond_pairs)
 
     rows = []
-    for name in SERVICE_NAMES:
-        svc = state["services"].get(name, default_service_status())
+    for name, svc in service_view(state).items():
+																   
         status = svc["last_status"]
         css = {"ok": "status-ok", "error": "status-error", "skipped": "status-skipped"}.get(status, "status-never")
+        last_ok = _fmt_ago(svc["last_success_ts"]) if svc["enabled"] else "-"
         rows.append(
             f"<tr><td>{name}</td>"
             f'<td class="{css}">{status}</td>'
-            f"<td>{_fmt_ago(svc['last_success_ts'])}</td>"
+            f"<td>{last_ok}</td>"
             f"<td><code>{svc['last_message'][:120]}</code></td></tr>"
         )
     service_rows = "\n".join(rows)
@@ -715,12 +753,14 @@ def render_status_json() -> dict:
     return {
         "last_push_ts": state.get("last_push_ts", 0),
         "last_conditions": state.get("last_conditions", {}),
-        "services": state.get("services", {}),
+        "services": service_view(state),
     }
 
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
+
+_PASSWORD_RE = re.compile(r"(PASSWORD=)[^&]*", re.IGNORECASE)
 
 class PushHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -749,7 +789,8 @@ class PushHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/weatherstation/updateweatherstation.php":
             query = urllib.parse.parse_qs(parsed.query)
-            log.info("Raw request: %s", self.path)
+            # Mask the console's station key so it doesn't end up in logs.
+            log.info("Raw request: %s", _PASSWORD_RE.sub(r"\1***", self.path))
 
             # Respond immediately so the console doesn't retry
             self.send_response(200)
@@ -767,6 +808,12 @@ class PushHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 def main():
+    enabled = [n for n in SERVICE_NAMES if ENABLED[n]]
+    disabled = [n for n in SERVICE_NAMES if not ENABLED[n]]
+    log.info("Forwarding enabled: %s", ", ".join(enabled) or "none (local receiver only)")
+    if disabled:
+        log.info("Forwarding disabled (no credentials): %s", ", ".join(disabled))
+
     server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), PushHandler)
     log.info("Listening on 0.0.0.0:%d — waiting for console pushes, web UI at /...", LISTEN_PORT)
     try:
